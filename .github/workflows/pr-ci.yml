@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: project-pr-ci-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
+  group: project-pr-ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
@@ -23,17 +23,18 @@ jobs:
       - name: 检出待合并的提交
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.merge_group.head_sha || github.sha }}
           persist-credentials: false
       - name: 校验提交与项目内容
         env:
           QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
         shell: bash
         run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          expected="$GITHUB_SHA"
           if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
-            test "$GITHUB_SHA" = "$QUEUE_SHA"
+            expected="${QUEUE_SHA:?缺少合并组提交}"
           fi
+          test "$(git rev-parse HEAD)" = "$expected"
           # 只在临时环境安装指定版本和摘要的解析器，不从项目导入代码。
           tools=$(mktemp -d)
           python3 -I -m venv "$tools/venv"
@@ -49,6 +50,7 @@ jobs:
           import os
           import re
           import subprocess
+          import unicodedata
           from html.parser import HTMLParser
           from pathlib import Path
           from tempfile import TemporaryDirectory
@@ -57,6 +59,7 @@ jobs:
           from markdown_it import MarkdownIt
 
           MAIN_DOCUMENT = "README.zh-CN.md"
+          CHECK_SKILL_REFERENCES = False
 
 
           class Invalid(Exception):
@@ -77,7 +80,9 @@ jobs:
 
               def handle_starttag(self, tag, attrs):
                   values = dict(attrs)
-                  if value := values.get("id") or (tag == "a" and values.get("name")):
+                  if value := values.get("id"):
+                      self.ids.add(value)
+                  if tag == "a" and (value := values.get("name")):
                       self.ids.add(value)
                   for key in ("href", "src"):
                       if key in values:
@@ -87,23 +92,33 @@ jobs:
           parser = Parser("commonmark")
 
 
+          def heading_id(label, used, counters):
+              # 分解形式的重音和其他语言的组合标记也属于锚点，不做 Unicode 规范化。
+              slug = "".join("-" if c == " " else c for c in label.lower()
+                             if c in " -" or unicodedata.category(c)[0] in "LMN" or unicodedata.category(c) == "Pc")
+              # 每个标题从之前的序号继续，仅在自动标题中查重，保留自然出现的数字后缀。
+              suffix = counters.get(slug, 0)
+              candidate = f"{slug}-{suffix}" if suffix else slug
+              while candidate in used:
+                  suffix += 1
+                  candidate = f"{slug}-{suffix}"
+              used.add(candidate)
+              counters[slug] = suffix + 1
+
+
           def inspect(text, require_title):
               if not text.strip() or "\0" in text:
                   raise Invalid("空文档或包含非法字符")
               tokens = parser.parse(text)
               html = Html()
               title, code = False, set()
+              headings, counters = set(), {}
               for i, token in enumerate(tokens):
                   if token.type == "heading_open":
                       parts = tokens[i + 1].children or []
                       label = "".join(t.content for t in parts if t.type in ("text", "code_inline", "image"))
                       title |= token.tag == "h1" and token.level == 0 and bool(label.strip())
-                      slug = re.sub(r"[^\w -]", "", label.lower()).replace(" ", "-")
-                      candidate, suffix = slug, 0
-                      while candidate in html.ids:
-                          suffix += 1
-                          candidate = f"{slug}-{suffix}"
-                      html.ids.add(candidate)
+                      heading_id(label, headings, counters)
                   if token.type in ("code_block", "fence"):
                       start, end = token.map
                       lines = token.content.count("\n") + int(bool(token.content) and not token.content.endswith("\n"))
@@ -118,6 +133,7 @@ jobs:
                       elif child.type in ("link_open", "image"):
                           html.links.append(child.attrs["href" if child.type == "link_open" else "src"])
               html.close()
+              html.ids.update(headings)
               if require_title and not title:
                   raise Invalid("缺少非空一级标题")
               for number, line in enumerate(text.split("\n")):
@@ -132,8 +148,9 @@ jobs:
               try:
                   url = urlsplit(href)
                   if url.scheme in ("http", "https") or url.netloc:
+                      port = url.port
                       if (not url.hostname or re.search(r"\s", url.hostname)
-                              or url.netloc.endswith(":") or url.port == 0):
+                              or url.netloc.endswith(":") or (port is not None and not 1 <= port <= 65535)):
                           raise Invalid("主机或端口无效")
                       return
                   if url.scheme:
@@ -156,6 +173,7 @@ jobs:
                       raise Invalid("目录没有可核对的 README")
               if fragment and target in docs and fragment not in docs[target].ids:
                   raise Invalid("章节锚点不存在")
+              return target
 
 
           def location(root, path, index):
@@ -165,11 +183,12 @@ jobs:
               return f"第 {index} 个 Git 文件"
 
 
-          def validate(root, tracked, entry="README.md"):
+          def validate(root, tracked, entry="README.md", require_references=False):
               if root / entry not in tracked:
                   raise Invalid("缺少项目说明")
               targets = {p for path in tracked for p in (path, *path.parents) if p.is_relative_to(root)}
               docs, readmes = {}, {}
+              references = set()
               for i, path in enumerate(sorted(tracked), 1):
                   if path.suffix.lower() not in (".md", ".markdown"):
                       continue
@@ -187,11 +206,24 @@ jobs:
                   if path in docs:
                       for j, href in enumerate(docs[path].links, 1):
                           try:
-                              check_link(root, path, href, targets, docs, readmes)
+                              target = check_link(root, path, href, targets, docs, readmes)
+                              if (path == root / "SKILL.md" and target in docs
+                                      and target.is_relative_to(root / "references")):
+                                  references.add(target)
                           except Invalid as error:
                               raise Invalid(f"{location(root, path, i)} 的第 {j} 个链接，{error}") from None
+              if require_references and not references:
+                  raise Invalid("SKILL.md 未引用有效的 references 文档")
               return len(docs)
 
+
+          # 先插入带数字的标题，后续同名标题应跳过该编号，且不从零重复搜索。
+          seen, next_id = set(), {}
+          heading_id("示例-1", seen, next_id)
+          for _ in range(10000):
+              heading_id("示例", seen, next_id)
+          if len(seen) != 10001 or "示例-10000" not in seen or next_id["示例"] != 10001:
+              raise SystemExit("重复标题编号异常")
 
           # 回归用例只使用临时样本，不能依赖仓库恰好不存在某个非法目标。
           with TemporaryDirectory() as tmp:
@@ -213,6 +245,24 @@ jobs:
                                 + chr(96) + "[示例](missing.md)" + chr(96) + "\n~~~\n<<<<<<< HEAD\n~~~~")
               validate(root, tracked)
               page.write_text("# Intro")
+              readme.write_text("<a id='intro' name='legacy'></a>\n\n# Intro\n## Cafe\u0301\n## हिन्दी\n"
+                                "[新](#intro) [旧](#legacy) [重音](#cafe%CC%81) [组合](#हिन्दी)\n"
+                                "[最小端口](https://example.org:1/) [最大端口](https://example.org:65535/)")
+              validate(root, tracked)
+              skill, ref = root / "SKILL.md", root / "references/API(v2).md"
+              ref.parent.mkdir()
+              ref.write_text("# Intro")
+              skill_files = tracked | {skill, ref}
+              for dest in ('references/API(v2).md', 'references/API(v2).md "详情"', 'references/API%28v2%29.md#intro'):
+                  skill.write_text(f"[说明]({dest})")
+                  validate(root, skill_files, require_references=True)
+              for content in ("# 没有参考链接", "[说明](references/missing.md)", "[说明](references/API(v2).md#no)"):
+                  skill.write_text(content)
+                  try:
+                      validate(root, skill_files, require_references=True)
+                  except Invalid:
+                      continue
+                  raise SystemExit("参考文档索引反例未被拦截")
               for case in ("~~~\n# 示例\n~~~", "#\n正文", "# 标题\n~~~", "# 标题\n<<<<<<< HEAD",
                            "# 标题\n[说明](missing.md)", '# 标题\n[说明](missing.md "详情")',
                            "# 标题\n[根](/missing.md)", "# 标题\n![图](/missing.png)", "# 标题\n[越界](../)",
@@ -221,6 +271,9 @@ jobs:
                            "# 标题\n[章节](docs/API(v2).md#missing)", "# 标题\n[本页](#missing)",
                            "# 标题\n[目录](docs/#missing)", "# 标题\n[错误](%)", "# 标题\n[错误](%ZZ)",
                            "# 标题\n<a href='missing.md'>链接</a>", "# 标题\n\n<div><img src='missing.png'></div>",
+                           "# Cafe\u0301\n[缺重音](#cafe)", "# 标题\n[未声明](#legacy)",
+                           "<a id='intro'></a>\n\n# Intro\n[无重复](#intro-1)",
+                           "# 标题\n[端口](https://example.org:0/)", "# 标题\n[端口](https://example.org:/)",
                            "# 标题\n[端口](https://example.org:abc/)", "# 标题\n[端口](https://example.org:65536/)"):
                   readme.write_text(case)
                   try:
@@ -238,7 +291,7 @@ jobs:
           try:
               root = Path.cwd()
               files = {root / name for name in raw.decode().split("\0") if name}
-              count = validate(root, files, MAIN_DOCUMENT)
+              count = validate(root, files, MAIN_DOCUMENT, CHECK_SKILL_REFERENCES)
           except Invalid as error:
               raise SystemExit(str(error)) from None
           except UnicodeDecodeError:
